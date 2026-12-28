@@ -10,8 +10,8 @@ run() { docker run --rm --platform linux/arm64 --network none "$@"; }
 
 # AWS: /opt is for layers and /tmp must stay empty, /var/task must be an empty directory, /etc/hosts and
 # /etc/resolv.conf must exist.
-LAYOUT="$(run --entrypoint /bin/sh "$IMAGE" -c 'ls -A /opt /tmp /var/task 2>&1; test -e /etc/hosts && test -e /etc/resolv.conf && echo etc-ok')"
-[[ "$LAYOUT" == $'/opt:\n\n/tmp:\n\n/var/task:\netc-ok' ]] || { echo "unexpected image layout:" >&2; echo "$LAYOUT" >&2; exit 1; }
+LAYOUT="$(run --entrypoint /bin/sh "$IMAGE" -c 'ls -A /opt /tmp /var/task 2>&1; test -e /etc/hosts && test -e /etc/resolv.conf && echo etc-ok; test -x /usr/local/bin/php && test -x /var/runtime/bootstrap && echo exec-ok')"
+[[ "$LAYOUT" == $'/opt:\n\n/tmp:\n\n/var/task:\netc-ok\nexec-ok' ]] || { echo "unexpected image layout:" >&2; echo "$LAYOUT" >&2; exit 1; }
 
 TASK="$(mktemp -d)"; trap 'rm -rf "$TASK"' EXIT
 cat > "$TASK/bootstrap" <<'SH'
