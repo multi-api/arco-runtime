@@ -39,9 +39,10 @@ jobs:
         run: |
           [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
           [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"  # read now: later [[ =~ ]] tests overwrite BASH_REMATCH
           [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
           [[ "$SPC_TAG" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "invalid spc tag" >&2; exit 1; }
-          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "MINOR=$MINOR" >> "$GITHUB_ENV"
           echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,9 +75,10 @@ jobs:
         run: |
           [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
           [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"  # read now: later [[ =~ ]] tests overwrite BASH_REMATCH
           [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
           [[ "$SPC_TAG" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "invalid spc tag" >&2; exit 1; }
-          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "MINOR=$MINOR" >> "$GITHUB_ENV"
           echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,9 +158,10 @@ jobs:
         run: |
           [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
           [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"  # read now: later [[ =~ ]] tests overwrite BASH_REMATCH
           [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
           [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] || { echo "RUNTIME_PUBLISHER_ROLE_ARN is not set to a role ARN" >&2; exit 1; }
-          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "MINOR=$MINOR" >> "$GITHUB_ENV"
           echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
           echo "VERSION=${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
