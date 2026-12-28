@@ -11,7 +11,7 @@ class PolicyTest(unittest.TestCase):
     def test_roles_trust_only_their_environment(self):
         for env in ("runtime-publish", "runtime-promote"):
             cond = i.trust("111122223333", env)["Statement"][0]["Condition"]["StringEquals"]
-            self.assertEqual(cond["token.actions.githubusercontent.com:sub"], f"repo:multi-api/arco-runtime:environment:{env}")
+            self.assertEqual(cond["token.actions.githubusercontent.com:sub"], f"repo:multi-api@215907801/arco-runtime@1419002961:environment:{env}")
             self.assertEqual(cond["token.actions.githubusercontent.com:aud"], "sts.amazonaws.com")
 
     def test_runtime_is_shared_through_c1_only(self):
