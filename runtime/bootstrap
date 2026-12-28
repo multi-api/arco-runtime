@@ -1,0 +1,6 @@
+#!/bin/sh
+# Entry point of the Arco managed PHP runtime. Contract c1: ARCO_PHP_BINARY names the PHP CLI, and the function zip's
+# own bootstrap (at $LAMBDA_TASK_ROOT/bootstrap) picks the console, worker or HTTP runtime and runs it with that PHP.
+export ARCO_PHP_BINARY=/usr/local/bin/php
+export ARCO_RUNTIME_CONTRACT=c1
+exec "${LAMBDA_TASK_ROOT:-/var/task}/bootstrap" "$@"

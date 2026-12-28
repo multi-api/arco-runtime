@@ -59,3 +59,51 @@ bash tests/parity-test.sh
 bash tests/build-php-args-test.sh
 bash tests/add-php-cli-test.sh
 ```
+
+## Managed PHP runtime
+
+Arco's classic functions (console, queue workers, `http()` functions, event-mode web) can run on a Lambda [customer-managed runtime](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-customer-managed.html) that Multi API publishes, instead of carrying `bin/php` in every deploy. Customers opt in with `managed(true)` (or the Arco Cloud setting). The runtime has its own release cycle: its PHP CLI is built at its own PHP patch version, independent of the FrankenPHP builds above.
+
+- **Account:** `multiapi-common`. **Regions:** `runtime/regions` (`sa-west-1` has no customer-managed runtimes yet).
+- **Runtimes:** one per PHP minor, named in `runtime/php-<minor>.json` (`arco-php-85`): `arn:aws:lambda:<region>:<account>:runtime/arco-php-85`.
+- **Alias `c1`:** what customer functions use. It names the runtime contract with the function zip: `ARCO_PHP_BINARY=/usr/local/bin/php`, `ARCO_RUNTIME_CONTRACT=c1`, the PHP minor and exactly the extensions in `runtime/php-<minor>.json`. A version that breaks the contract goes under a new alias. Functions in Auto mode start on the version `c1` points to at their next cold start.
+- **Alias `canary`:** used only by the `arco-runtime-canary` function, to check a version before `c1` moves.
+- **Sharing:** any AWS account may associate `c1` (resource policy principal `*`, action `lambda:AssociateRuntimeAlias`); versions and images stay private.
+- **Image:** `runtime/Dockerfile`: `public.ecr.aws/lambda/provided:al2023` (pinned by digest), the PHP CLI at `/usr/local/bin/php`, and `runtime/bootstrap`, which runs the function zip's own `bootstrap`. An OCI image index, arm64 only for now. ECR repository `arco-runtime`, tags `php-<build>` (immutable).
+- **Build id:** `<php-version>-r<revision>`, for example `8.5.14-r1`. Release tag `runtime-php-8.5.14-r1`, runtime version name `8.5.14-r1`. The release holds `php-linux-aarch64`, `SHA256SUMS` and `runtime.json` (PHP version, CLI sha256 and extensions, image digest, version ARN per region).
+
+### Publishing a runtime version
+
+Dry run (builds the CLI, checks its version and extensions against `runtime/php-<minor>.json`, builds and smoke-tests the image; uploads the result as an artifact):
+
+```bash
+gh workflow run publish-runtime.yml -f php_version=8.5.14 -f revision=1 -f spc_tag=2.8.5 -f publish=false
+```
+
+Publish (pushes the image to every region, creates the runtime versions, runs the canary, attests the CLI and the image, creates the release). It never moves `c1`:
+
+```bash
+gh workflow run publish-runtime.yml -f php_version=8.5.14 -f revision=1 -f spc_tag=2.8.5 -f publish=true
+```
+
+### Promoting a version (moves `c1`)
+
+One region first, the rest after a soak. Every run waits for the owner's approval (`runtime-promote` environment). Rolling back is a promotion of the previous build.
+
+```bash
+gh workflow run promote-runtime.yml -f build=8.5.14-r1 -f regions=us-east-1
+gh workflow run promote-runtime.yml -f build=8.5.14-r1 -f regions=all
+```
+
+### One-time setup
+
+1. In `multiapi-common`, with admin credentials: `AWS_PROFILE=multiapi-common python3 -I scripts/runtime_infra.py plan`, then `apply`. It creates the GitHub OIDC provider, the roles `arco-runtime-publisher` (ECR push, runtime versions, canary alias and function), `arco-runtime-promoter` (alias `c1` only) and `arco-runtime-canary`, and per region the `arco-runtime` ECR repository and the shared runtimes. It needs boto3 1.45.8 or later (`pip install -r runtime/requirements.txt`).
+2. In this repository's settings: environments `runtime-publish` and `runtime-promote`, both limited to `main`, `runtime-promote` with the owner as required reviewer; variables `RUNTIME_PUBLISHER_ROLE_ARN` and `RUNTIME_PROMOTER_ROLE_ARN`.
+
+Tests (no AWS needed):
+
+```bash
+python3 -I tests/runtime_aws_test.py
+python3 -I tests/runtime_infra_test.py
+scripts/runtime-smoke.sh <local-image> <php-version>   # needs Docker
+```
