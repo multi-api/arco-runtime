@@ -1,0 +1,248 @@
+name: Publish managed runtime
+# Builds the PHP CLI at its own PHP version, packs it in the Arco managed runtime image, publishes the image as a Lambda
+# customer-managed runtime version in every region of runtime/regions and checks it with the canary function.
+# It never moves the c1 alias that customer functions use: promote-runtime.yml does, after the owner's approval.
+on:
+  workflow_dispatch:
+    inputs:
+      php_version:
+        description: PHP version (e.g. 8.5.14); its minor must have runtime/php-<minor>.json
+        required: true
+      revision:
+        description: Runtime revision for this PHP version (1, 2, ...)
+        required: true
+      spc_tag:
+        description: static-php-cli release tag for the PHP CLI (e.g. 2.8.5)
+        required: true
+        type: string
+      publish:
+        description: Publish to AWS and create the release (false = dry run, upload as artifact)
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: publish-runtime-${{ inputs.php_version }}-${{ inputs.revision }}
+  cancel-in-progress: false
+env:
+  PHP_VERSION: ${{ inputs.php_version }}
+  REVISION: ${{ inputs.revision }}
+  SPC_TAG: ${{ inputs.spc_tag }}
+jobs:
+  # Builds the PHP CLI with static-php-cli (third-party build code). Read-only token; its only output is the binary.
+  build-php:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs and ref
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
+          [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
+          [[ "$SPC_TAG" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "invalid spc tag" >&2; exit 1; }
+          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the PHP CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          SPEC="runtime/php-${MINOR}.json"
+          [[ -f "$SPEC" ]] || { echo "no $SPEC: PHP $MINOR has no managed runtime" >&2; exit 1; }
+          scripts/build-php.sh "$PHP_VERSION" "$SPC_TAG" "$(jq -r .spc_extensions "$SPEC")" php-cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: php-cli-${{ env.TAG }}
+          path: php-cli/php-linux-aarch64
+          if-no-files-found: error
+
+  # Checks the PHP CLI and the runtime image built around it; never runs build code. Read-only token.
+  verify:
+    needs: build-php
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      php_sha256: ${{ steps.record.outputs.php_sha256 }}
+    steps:
+      - name: Validate inputs and ref
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
+          [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
+          [[ "$SPC_TAG" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "invalid spc tag" >&2; exit 1; }
+          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse to overwrite an existing build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists" >&2; exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: php-cli-${{ env.TAG }}
+          path: dist
+      - name: Install PHP for the parity check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends php-cli
+      - name: Check the PHP version and extensions (contract c1)
+        run: |
+          chmod 0755 dist/php-linux-aarch64
+          dist/php-linux-aarch64 scripts/inspect.php > dist/php-inspect.json
+          # The expected extensions are the runtime contract for this minor: what Arco's console has always had.
+          jq --arg php "$PHP_VERSION" '{php: $php, extensions: .extensions}' "runtime/php-${MINOR}.json" > dist/expected.json
+          php -n scripts/parity.php dist/expected.json dist/php-inspect.json
+      - name: PHP CLI size gate
+        run: |
+          SIZE="$(wc -c < dist/php-linux-aarch64 | tr -d ' ')"
+          (( SIZE <= 104857600 )) || { echo "php-linux-aarch64 is above 100 MB ($SIZE bytes)" >&2; exit 1; }
+      - name: Build and smoke-test the runtime image
+        run: |
+          cp runtime/Dockerfile runtime/bootstrap dist/
+          docker buildx build --platform linux/arm64 --provenance=false --sbom=false --load -t arco-runtime:verify dist
+          scripts/runtime-smoke.sh arco-runtime:verify "$PHP_VERSION"
+      - name: Record runtime.json
+        id: record
+        run: |
+          SHA="$(sha256sum dist/php-linux-aarch64 | cut -d' ' -f1)"
+          SIZE="$(wc -c < dist/php-linux-aarch64 | tr -d ' ')"
+          jq -n --arg id "${PHP_VERSION}-r${REVISION}" --arg php "$PHP_VERSION" --arg minor "$MINOR" \
+            --arg runtime "$(jq -r .runtime "runtime/php-${MINOR}.json")" --arg sha "$SHA" --argjson size "$SIZE" \
+            --arg spc "$SPC_TAG" --arg base "$(sed -n 's/^FROM //p' runtime/Dockerfile)" \
+            --slurpfile i dist/php-inspect.json --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{id: $id, php: $php, minor: $minor, runtime: $runtime, contract: "c1", arch: ["arm64"],
+              php_cli: {sha256: $sha, size: $size, spc: $spc, extensions: $i[0].extensions},
+              base_image: $base, built_at: $now}' > dist/runtime.json
+          echo "$SHA  php-linux-aarch64" > dist/SHA256SUMS
+          echo "php_sha256=$SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.TAG }}
+          path: |
+            dist/php-linux-aarch64
+            dist/SHA256SUMS
+            dist/runtime.json
+          if-no-files-found: error
+
+  # Holds the AWS and release credentials. Never executes the PHP CLI (the image build only copies it).
+  publish:
+    needs: verify
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    environment: runtime-publish
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERIFIED_PHP_SHA256: ${{ needs.verify.outputs.php_sha256 }}
+      # In multiapi-common: ECR push to arco-runtime, runtime versions, the canary alias and the canary function only.
+      ROLE_ARN: ${{ vars.RUNTIME_PUBLISHER_ROLE_ARN }}
+      REPOSITORY: arco-runtime
+    steps:
+      - name: Validate inputs and ref
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "must run from main (got $GITHUB_REF)" >&2; exit 1; }
+          [[ "$PHP_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || { echo "invalid php version" >&2; exit 1; }
+          [[ "$REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "invalid revision" >&2; exit 1; }
+          [[ "$ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]] || { echo "RUNTIME_PUBLISHER_ROLE_ARN is not set to a role ARN" >&2; exit 1; }
+          echo "MINOR=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          echo "TAG=runtime-php-${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
+          echo "VERSION=${PHP_VERSION}-r${REVISION}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.TAG }}
+          path: dist
+      - name: Re-verify the artifact (no execution)
+        run: |
+          cd dist
+          SHA="$(sha256sum php-linux-aarch64 | cut -d' ' -f1)"
+          [[ "$VERIFIED_PHP_SHA256" =~ ^[0-9a-f]{64}$ && "$SHA" == "$VERIFIED_PHP_SHA256" ]] || { echo "php-linux-aarch64 differs from the verify job output" >&2; exit 1; }
+          [[ "$SHA" == "$(jq -r .php_cli.sha256 runtime.json)" ]] || { echo "sha256 differs from runtime.json" >&2; exit 1; }
+          [[ "$(wc -c < php-linux-aarch64 | tr -d ' ')" == "$(jq -r .php_cli.size runtime.json)" ]] || { echo "size differs from runtime.json" >&2; exit 1; }
+          [[ "$VERSION" == "$(jq -r .id runtime.json)" && "$PHP_VERSION" == "$(jq -r .php runtime.json)" ]] || { echo "runtime.json is for another build" >&2; exit 1; }
+          [[ "$SPC_TAG" == "$(jq -r .php_cli.spc runtime.json)" ]] || { echo "runtime.json spc differs from the spc_tag input" >&2; exit 1; }
+          [[ "$(jq -r .runtime runtime.json)" == "$(jq -r .runtime "../runtime/php-${MINOR}.json")" ]] || { echo "runtime name differs from runtime/php-${MINOR}.json" >&2; exit 1; }
+          sha256sum -c SHA256SUMS
+          echo "RUNTIME=$(jq -r .runtime runtime.json)" >> "$GITHUB_ENV"
+          echo "REGIONS=$(paste -sd, ../runtime/regions)" >> "$GITHUB_ENV"
+      - name: Refuse to overwrite an existing build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists" >&2; exit 1
+          fi
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: publish-runtime-${{ github.run_id }}
+      - name: Install the AWS SDK (hash-pinned)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --require-hashes --only-binary=:all: -r runtime/requirements.txt
+      - name: Build the image and push it to every region
+        run: |
+          ACCOUNT="$(aws sts get-caller-identity --query Account --output text)"
+          cp runtime/Dockerfile runtime/bootstrap dist/
+          FIRST=""
+          for REGION in $(cat runtime/regions); do
+            REGISTRY="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com"
+            aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+            if [[ -z "$FIRST" ]]; then
+              # The arm64 image, then an OCI image index over it (arm64 only for now) so x86_64 can be added later
+              # under the same runtime. Two tags: the repository's tags are immutable.
+              docker buildx build --platform linux/arm64 --provenance=false --sbom=false \
+                --output "type=image,name=${REGISTRY}/${REPOSITORY}:php-${VERSION}-arm64,oci-mediatypes=true,push=true" dist
+              docker buildx imagetools create --tag "${REGISTRY}/${REPOSITORY}:php-${VERSION}" "${REGISTRY}/${REPOSITORY}:php-${VERSION}-arm64"
+              FIRST="${REGISTRY}/${REPOSITORY}:php-${VERSION}"
+              DIGEST="$(docker buildx imagetools inspect "$FIRST" --format '{{json .Manifest}}' | jq -r .digest)"
+            else
+              docker buildx imagetools create --tag "${REGISTRY}/${REPOSITORY}:php-${VERSION}" "${FIRST%:*}@${DIGEST}"
+            fi
+            GOT="$(docker buildx imagetools inspect "${REGISTRY}/${REPOSITORY}:php-${VERSION}" --format '{{json .Manifest}}' | jq -r .digest)"
+            [[ "$GOT" == "$DIGEST" ]] || { echo "$REGION has digest $GOT, not $DIGEST" >&2; exit 1; }
+          done
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no image digest" >&2; exit 1; }
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=${FIRST%:*}" >> "$GITHUB_ENV"
+      - name: Attest the PHP CLI
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/php-linux-aarch64
+      - name: Attest the runtime image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: false
+      - name: Create the runtime versions (no alias moves)
+        run: .venv/bin/python -I scripts/runtime_aws.py publish --runtime "$RUNTIME" --version "$VERSION" --repository "$REPOSITORY" --digest "$DIGEST" --regions "$REGIONS" | tee dist/versions.jsonl
+      - name: Canary (moves only the canary alias)
+        run: .venv/bin/python -I scripts/runtime_aws.py canary --runtime "$RUNTIME" --version "$VERSION" --php "$PHP_VERSION" --extensions "runtime/php-${MINOR}.json" --regions "$REGIONS"
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq --arg digest "$DIGEST" --slurpfile v dist/versions.jsonl \
+            '.image = {repository: env.REPOSITORY, digest: $digest} | .versions = [$v[] | {region, arn}]' \
+            dist/runtime.json > dist/runtime.json.new && mv dist/runtime.json.new dist/runtime.json
+          gh release create "$TAG" dist/php-linux-aarch64 dist/SHA256SUMS dist/runtime.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Arco managed PHP runtime ${VERSION} (PHP ${PHP_VERSION}, runtime ${RUNTIME}, image ${DIGEST}). Published as a runtime version in $(echo "$REGIONS" | tr , ' '); the c1 alias has not moved. Promote with promote-runtime.yml. See runtime.json."

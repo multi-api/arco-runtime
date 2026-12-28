@@ -1,0 +1,3 @@
+#!/bin/sh
+# Canary function of the Arco managed PHP runtime: answers every invocation with what the runtime provides.
+exec "$ARCO_PHP_BINARY" "$LAMBDA_TASK_ROOT/probe.php"
