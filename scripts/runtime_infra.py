@@ -25,7 +25,10 @@ import json
 import os
 import sys
 
-REPO = "multi-api/arco-runtime"
+# The repository uses GitHub's immutable OIDC subject (owner and repository ids), so the token's sub is
+# repo:multi-api@<owner-id>/arco-runtime@<repo-id>:environment:<env>. It stops matching if the repository is deleted and
+# recreated under the same name. Read with: gh api repos/multi-api/arco-runtime/actions/oidc/customization/sub
+REPO_SUBJECT = "multi-api@215907801/arco-runtime@1419002961"
 REPOSITORY = "arco-runtime"
 OIDC_HOST = "token.actions.githubusercontent.com"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,7 +54,7 @@ def trust(account: str, environment: str) -> dict:
         "Principal": {"Federated": f"arn:aws:iam::{account}:oidc-provider/{OIDC_HOST}"},
         "Action": "sts:AssumeRoleWithWebIdentity",
         "Condition": {"StringEquals": {f"{OIDC_HOST}:aud": "sts.amazonaws.com",
-                                       f"{OIDC_HOST}:sub": f"repo:{REPO}:environment:{environment}"}},
+                                       f"{OIDC_HOST}:sub": f"repo:{REPO_SUBJECT}:environment:{environment}"}},
     }]}
 
 
